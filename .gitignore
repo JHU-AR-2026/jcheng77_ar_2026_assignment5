@@ -1,0 +1,6 @@
+# Blender backups
+*.blend1
+# local working files (not part of the submission repo)
+/character.blend
+/homework5_screenshots_*.png
+/submission/

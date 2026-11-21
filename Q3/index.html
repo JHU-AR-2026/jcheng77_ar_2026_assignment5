@@ -1,0 +1,164 @@
+<!DOCTYPE html>
+<html>
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>AR Character Actions (Q3)</title>
+  <style>
+    html, body { margin: 0; height: 100%; overflow: hidden; background: #222; }
+    #renderCanvas { width: 100%; height: 100%; touch-action: none; }
+    #hud {
+      position: absolute; top: 10px; left: 10px; color: #fff;
+      font: 14px sans-serif; background: rgba(0,0,0,.55);
+      padding: 6px 10px; border-radius: 6px; pointer-events: none;
+    }
+  </style>
+  <script src="https://cdn.babylonjs.com/babylon.js"></script>
+  <script src="https://cdn.babylonjs.com/loaders/babylonjs.loaders.min.js"></script>
+</head>
+<body>
+<canvas id="renderCanvas"></canvas>
+<div id="hud">Loading model…</div>
+
+<script>
+// ---------------- CONFIG: edit these to match your Q2.d export ----------------
+const MODEL_FILE   = "model.glb";                        // your exported GLB, same folder as this file
+const ACTION_NAMES = ["Surprise", "Angry", "Walk"];      // action names exported from Blender
+const MODEL_SCALE  = 0.5;                                // shrink/grow the character
+const MODEL_POS    = new BABYLON.Vector3(0, 0, 1.5);     // 1.5 m in front of you, on the floor
+// -------------------------------------------------------------------------------
+
+const canvas = document.getElementById("renderCanvas");
+const hud    = document.getElementById("hud");
+const engine = new BABYLON.Engine(canvas, true);
+
+async function createScene() {
+  const scene = new BABYLON.Scene(engine);
+  scene.clearColor = new BABYLON.Color4(0, 0, 0, 0);     // transparent so AR passthrough shows
+
+  // Desktop preview camera (replaced by the headset/phone camera in AR)
+  const camera = new BABYLON.ArcRotateCamera("cam", -Math.PI / 2, Math.PI / 2.5, 3,
+                                             new BABYLON.Vector3(0, 0.5, 1.5), scene);
+  camera.attachControl(canvas, true);
+
+  const hemi = new BABYLON.HemisphericLight("hemi", new BABYLON.Vector3(0, 1, 0), scene);
+  hemi.intensity = 1.0;
+  const dir = new BABYLON.DirectionalLight("dir", new BABYLON.Vector3(-1, -2, 1), scene);
+  dir.intensity = 0.6;
+
+  // ---- Load the character ----
+  const result = await BABYLON.SceneLoader.ImportMeshAsync("", "./", MODEL_FILE, scene);
+  const root = result.meshes[0];                          // glTF __root__ node
+  root.scaling.scaleInPlace(MODEL_SCALE);                 // keeps glTF handedness sign
+  root.position = MODEL_POS.clone();
+  // glTF front faces +Z here; turn the character around so it faces the viewer (and walks toward you)
+  root.rotate(BABYLON.Axis.Y, Math.PI, BABYLON.Space.WORLD);
+
+  // ---- Animation groups (one per Blender action) ----
+  const groups = result.animationGroups;
+  groups.forEach(g => g.stop());                          // Babylon auto-plays the first one
+  console.log("Animation groups found:", groups.map(g => g.name));
+
+  // Use the names in ACTION_NAMES if they all exist, otherwise use export order
+  let actions = ACTION_NAMES.map(n => groups.find(g => g.name === n)).filter(Boolean);
+  if (actions.length !== ACTION_NAMES.length) actions = groups;
+
+  let current = -1;
+
+  function stopCurrent() {
+    if (current >= 0) {
+      actions[current].reset();   // return face/bones to the first frame (rest pose)
+      actions[current].stop();
+    }
+  }
+
+  function play(i) {
+    if (actions.length === 0) return;
+    stopCurrent();
+    current = ((i % actions.length) + actions.length) % actions.length;
+    const g = actions[current];
+    g.start(true, 1.0, g.from, g.to, false);              // loop the action
+    hud.textContent = `Action ${current + 1}/${actions.length}: ${g.name}`;
+  }
+
+  function stopAll() {
+    stopCurrent();
+    current = -1;
+    hud.textContent = "Stopped (rest pose)";
+  }
+
+  hud.textContent = `Loaded ${actions.length} actions: ${actions.map(a => a.name).join(", ")}  |  keys 1/2/3, space = next, 0 = stop`;
+
+  // ---- Keyboard fallback for desktop testing ----
+  window.addEventListener("keydown", e => {
+    if (e.key === "1") play(0);
+    if (e.key === "2") play(1);
+    if (e.key === "3") play(2);
+    if (e.key === " ") play(current + 1);
+    if (e.key === "0") stopAll();
+  });
+
+  // ---- WebXR AR session ----
+  let xr = null;
+  try {
+    xr = await scene.createDefaultXRExperienceAsync({
+      uiOptions: { sessionMode: "immersive-ar", referenceSpaceType: "local-floor" },
+      optionalFeatures: true
+    });
+  } catch (err) {
+    console.warn("WebXR AR not available on this device/browser:", err);
+  }
+
+  // ---- Controller buttons ----
+  // Right controller: A = action 1, B = action 2, trigger = action 3 (walk)
+  // Left  controller: X = action 1, Y = action 2, trigger = action 3 (walk)
+  // Either grip/squeeze = stop (back to rest pose)
+  if (xr) {
+    xr.input.onControllerAddedObservable.add(controller => {
+      controller.onMotionControllerInitObservable.add(mc => {
+        let bound = 0;
+        const bind = (id, fn) => {
+          const comp = mc.getComponent(id);
+          if (!comp) return;
+          bound++;
+          comp.onButtonStateChangedObservable.add(c => {
+            if (c.changes.pressed && c.pressed) fn();     // fire once per press
+          });
+        };
+
+        if (mc.handedness === "right") {
+          bind("a-button", () => play(0));
+          bind("b-button", () => play(1));
+        } else {
+          bind("x-button", () => play(0));
+          bind("y-button", () => play(1));
+        }
+        bind("xr-standard-trigger", () => play(2));
+        bind("xr-standard-squeeze", () => stopAll());
+
+        // Phones / generic controllers have no A/B buttons: main button cycles actions
+        if (bound === 0) {
+          const main = mc.getMainComponent();
+          if (main) {
+            main.onButtonStateChangedObservable.add(c => {
+              if (c.changes.pressed && c.pressed) play(current + 1);
+            });
+          }
+        }
+      });
+    });
+  }
+
+  return scene;
+}
+
+createScene().then(scene => {
+  engine.runRenderLoop(() => scene.render());
+}).catch(err => {
+  hud.textContent = "Error: " + err.message;
+  console.error(err);
+});
+window.addEventListener("resize", () => engine.resize());
+</script>
+</body>
+</html>
